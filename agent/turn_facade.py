@@ -65,6 +65,7 @@ class TurnFacadeMixin:
         cancel_background_review_for_live_turn(self)
 
         from agent import relay_runtime
+        from agent import storage_admission as _storage_admission
         from agent.agent_init_session import agent_interface
         from agent.aux_accounting import reset_accounting_context, set_accounting_context
         from agent.auxiliary_client import scoped_runtime_main
@@ -101,6 +102,10 @@ class TurnFacadeMixin:
         # Scope tokens start None: early returns leave the try before the set_*() calls and
         # the finally resets each one unconditionally.
         token = affinity_token = acct_token = None
+        # Advisory storage-admission observation (disabled by default; see
+        # agent/storage_admission.py). None until the dispatch is admitted;
+        # early returns below never observed anything.
+        storage_observation = None
         task_started = task_finished = False
         relay_outcome = "failed"
 
@@ -174,6 +179,14 @@ class TurnFacadeMixin:
                   bind_session_data_use(data_use_requirement(conversation_history)),
                   bind_terminal_task(effective_task_id)):
                 try:
+                    # Advisory storage-admission observation (hermes-janitor
+                    # #39 launcher): observation-only, bounded, never blocks.
+                    # begin_dispatch returns None (cost: one config check)
+                    # when the integration is disabled.
+                    storage_observation = _storage_admission.begin_dispatch(
+                        self, platform=task_context["platform"],
+                        session_id=session_id, task_id=effective_task_id,
+                        relay_turn_id=relay_turn_id)
                     if lease is not None:
                         lease.start()
                     result = run_conversation(
@@ -198,6 +211,9 @@ class TurnFacadeMixin:
                 else "failed" if terminal.get("failed") is True
                 else "success"
             )
+            # Settle the advisory storage observation (complete/cancel);
+            # never raises, never affects the returned result.
+            _storage_admission.settle_dispatch(storage_observation, result=result)
             relay_runtime.SESSION_COORDINATOR.finish_logical_calls(relay_turn, outcome=relay_outcome)
             if task_started:
                 task_finished = True
@@ -210,6 +226,9 @@ class TurnFacadeMixin:
                 relay_outcome = "cancelled"
             elif isinstance(exc, TimeoutError):
                 relay_outcome = "timed_out"
+            # The dispatch attempt ended abnormally: cancel its advisory
+            # observation (no-op unless it had begun). Never masks `exc`.
+            _storage_admission.settle_dispatch(storage_observation, error=exc)
             if relay_turn is not None:
                 relay_runtime.SESSION_COORDINATOR.finish_logical_calls(
                     relay_turn, outcome=relay_outcome
