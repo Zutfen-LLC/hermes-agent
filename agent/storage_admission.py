@@ -33,7 +33,10 @@ subagent children — they all funnel through that facade):
 * settles the attempt at dispatch end: ``complete`` on a returned result,
   ``cancel`` on interruption or exception. Terminal attempts never
   resurrect; unrecorded/uncertain coverage stays explicitly uncertain
-  (never a fabricated known-empty ledger).
+  (never a fabricated known-empty ledger). Settle joins the heartbeat
+  thread with a 5 s bound, so a settle during an in-flight heartbeat RPC
+  (itself bounded by the advisory deadline) may add up to ~5 s once; the
+  thread is a daemon and never blocks interpreter exit.
 
 Non-blocking guarantees (proven by tests, mirrors the janitor launcher
 contract): an advisory would-refuse result, an unavailable evaluation, a
@@ -80,7 +83,7 @@ _launcher_cache: dict = {}
 _launcher_lock = threading.Lock()
 _store_cache: dict = {}
 _store_lock = threading.Lock()
-_provider_cache: dict = {}
+_config_cache: dict = {}
 
 
 def _settings() -> dict:
@@ -199,7 +202,12 @@ def _estimate(launcher_mod, settings: dict, *, assignment_id: str,
     inodes = settings.get("inode_estimate")
     cache_miss = settings.get("cache_miss_bytes")
     cache_miss = 0 if cache_miss is None else cache_miss
-    explicit = any(v is not None for v in (peak, inodes, cache_miss))
+    # Provenance must describe the DECLARED shape: an explicitly
+    # configured peak/inode, or a nonzero cache-miss. The neutral
+    # defaults (undeclared peaks, cache_miss 0) are class-default
+    # resolution, not an explicit estimate.
+    explicit = (peak is not None or inodes is not None
+                or cache_miss != 0)
     legs = tuple(
         launcher_mod.DomainEstimate(
             domain=str(d),
@@ -220,17 +228,20 @@ def _estimate(launcher_mod, settings: dict, *, assignment_id: str,
 
 
 def _observation_provider(settings: dict, launcher_mod):
-    """Fresh-observation provider over the janitor collector snapshot.
+    """Fresh-observation provider for ONE dispatch attempt.
 
     The launcher queries a provider with a single ``domain`` argument and
     expects *classified* ``DomainObservation``s. The janitor's own domain
     configurations (its ``[[domain]]`` sections: mountpoints, thresholds,
     reserve/inode floors, identity expectations) classify each snapshot
     entry via ``domains.observe_domain`` — the same consumption path the
-    scheduled maintenance tick uses. Without a snapshot path the
-    evaluation is honestly ``evaluation-unavailable``; missing/unreadable
-    snapshot evidence or an unknown domain fails closed inside the
-    advisory record and never blocks the dispatch.
+    scheduled maintenance tick uses. The janitor Config parse is cached
+    per process (static configuration), but a FRESH snapshot provider is
+    built for every call so each dispatch reads the collector's CURRENT
+    document — never one frozen at process start. Without a snapshot
+    path the evaluation is honestly ``evaluation-unavailable``;
+    missing/unreadable snapshot evidence or an unknown domain fails
+    closed inside the advisory record and never blocks the dispatch.
     """
     snapshot_path = settings.get("observation_snapshot_path")
     if snapshot_path is None:
@@ -248,14 +259,14 @@ def _observation_provider(settings: dict, launcher_mod):
                 "storage_admission: no janitor config found for domain "
                 "classification; advisory evaluation stays unavailable")
             return None
-        key = (os.path.abspath(resolved_config), os.path.abspath(snapshot_path))
+        cfg_key = os.path.abspath(resolved_config)
         with _launcher_lock:
-            cached = _provider_cache.get(key)
-        if cached is not None:
-            return cached
-        cfg = janitor_config.load_config(resolved_config)
-        domain_cfgs = {d.id: d for d in cfg.domains}
-        raw_provider = domains_mod.snapshot_provider(snapshot_path)
+            domain_cfgs = _config_cache.get(cfg_key)
+        if domain_cfgs is None:
+            cfg = janitor_config.load_config(resolved_config)
+            domain_cfgs = {d.id: d for d in cfg.domains}
+            with _launcher_lock:
+                _config_cache[cfg_key] = domain_cfgs
 
         def provider(domain):
             dcfg = domain_cfgs.get(domain)
@@ -263,13 +274,15 @@ def _observation_provider(settings: dict, launcher_mod):
                 raise KeyError(
                     f"domain {domain!r} absent from janitor config "
                     f"{resolved_config}")
+            # Fresh snapshot provider per dispatch: the closure re-reads
+            # the collector document lazily on first query, so the
+            # evaluation always sees the current collection.
+            raw_provider = domains_mod.snapshot_provider(snapshot_path)
             return domains_mod.observe_domain(
                 dcfg, lambda _mid, _mp: raw_provider(domain, dcfg.mountpoint),
                 now=time.time())
 
-        with _launcher_lock:
-            _provider_cache.setdefault(key, provider)
-            return _provider_cache[key]
+        return provider
     except BaseException as exc:
         logger.warning(
             "storage_admission: observation provider unavailable (%s)", exc)
@@ -358,27 +371,44 @@ def begin_dispatch(agent, *, platform: str, session_id: str,
             ledger_path=settings.get("ledger_path") or None,
             new_launch=True,
         )
-        observation = DispatchObservation(
-            handle=handle, record=record, assignment_id=assignment_id,
-            dispatch_attempt_id=attempt_id, platform=platform,
-            storage_class=getattr(estimate, "storage_class", None))
         try:
-            interval = settings.get("heartbeat_seconds")
-            interval = 300.0 if interval is None else float(interval)
-        except (TypeError, ValueError):
-            interval = 300.0
-        if handle is not None and interval > 0:
-            observation._hb_thread = threading.Thread(
-                target=_heartbeat_loop,
-                args=(observation, interval), name="storage-admission-hb",
-                daemon=True)
-            observation._hb_thread.start()
-        logger.info(
-            "storage_admission: %s attempt=%s assignment=%s platform=%s "
-            "class=%s reasons=%s",
-            observation.status, attempt_id, assignment_id, platform,
-            observation.storage_class,
-            ",".join(list(getattr(record, "reasons", []) or [])[:8]) or "-")
+            observation = DispatchObservation(
+                handle=handle, record=record, assignment_id=assignment_id,
+                dispatch_attempt_id=attempt_id, platform=platform,
+                storage_class=getattr(estimate, "storage_class", None))
+            try:
+                interval = settings.get("heartbeat_seconds")
+                interval = 300.0 if interval is None else float(interval)
+            except (TypeError, ValueError):
+                interval = 300.0
+            if handle is not None and interval > 0:
+                observation._hb_thread = threading.Thread(
+                    target=_heartbeat_loop,
+                    args=(observation, interval), name="storage-admission-hb",
+                    daemon=True)
+                observation._hb_thread.start()
+            logger.info(
+                "storage_admission: %s attempt=%s assignment=%s platform=%s "
+                "class=%s reasons=%s",
+                observation.status, attempt_id, assignment_id, platform,
+                observation.storage_class,
+                ",".join(list(getattr(record, "reasons", []) or [])[:8]) or "-")
+        except BaseException as exc:
+            # The attempt is already recorded in the store: if the
+            # observation cannot be handed to the caller (thread start
+            # failed, logging raised), cancel it immediately so no
+            # orphaned live commitment outlives this call.
+            logger.warning(
+                "storage_admission: begin failed after recording attempt "
+                "%s (%s); cancelling the recorded attempt", attempt_id, exc)
+            try:
+                if handle is not None:
+                    handle.cancel()
+            except BaseException:
+                logger.debug(
+                    "storage_admission: post-begin cancel failed for %s",
+                    attempt_id)
+            return None
         return observation
     except BaseException as exc:
         # An advisory failure must never surface into the dispatch path.

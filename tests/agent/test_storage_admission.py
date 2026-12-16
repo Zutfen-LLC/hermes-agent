@@ -38,13 +38,15 @@ GiB = 1024 ** 3
 
 @pytest.fixture(autouse=True)
 def _reset_integration_caches():
+    original_settings = sa._settings
     sa._launcher_cache.clear()
     sa._store_cache.clear()
-    sa._provider_cache.clear()
+    sa._config_cache.clear()
     yield
+    sa._settings = original_settings
     sa._launcher_cache.clear()
     sa._store_cache.clear()
-    sa._provider_cache.clear()
+    sa._config_cache.clear()
 
 
 class JanitorEnv:
@@ -160,6 +162,86 @@ class TestDisabledByDefault:
 
 
 class TestEnabledAdvisory:
+    def test_class_default_provenance_with_shipped_defaults(self, env, tmp_path):
+        # Reviewer probe (039-core review): shipped defaults (undeclared
+        # peaks, cache_miss 0) must be class-default resolution, never
+        # mislabelled as explicit estimates.
+        settings = make_settings(env, tmp_path)
+        assert settings["peak_bytes"] is None
+        assert settings["inode_estimate"] is None
+        assert settings["cache_miss_bytes"] == 0
+        sa._settings = lambda: settings
+        observation, relay = begin(env, tmp_path, settings)
+        assert observation.status == "would-admit", observation.record.reasons
+        assert observation.record.provenance == (
+            "hermes-storage-admission:class-defaults")
+
+    def test_observation_provider_reads_current_snapshot_per_dispatch(
+            self, env, tmp_path):
+        # Reviewer probe (039-core review): a long-lived process must see
+        # collector snapshot REWRITES — the snapshot document is re-read
+        # per dispatch, never frozen at first use.
+        settings = make_settings(env, tmp_path)
+        launcher_mod = sa._load_launcher(JANITOR_LIB)
+        first = sa._observation_provider(settings, launcher_mod)
+        assert callable(first)
+        obs1 = first("root")
+        assert obs1.is_fresh
+        env.write_snapshot(stale_seconds=3600)
+        second = sa._observation_provider(settings, launcher_mod)
+        obs2 = second("root")
+        # A fresh provider re-reads the rewritten document: the stale
+        # collection is classified UNKNOWN, unlike the first HEALTHY
+        # read — the document is not frozen at first use.
+        assert obs2.classification == "UNKNOWN"
+        # The first read classified the live collection into a usable
+        # band (band varies with real host headroom).
+        assert obs1.classification in ("HEALTHY", "NORMAL", "MAINTENANCE")
+
+    def test_post_begin_failure_cancels_recorded_attempt(self, env, tmp_path):
+        # Reviewer probe (039-core review): if anything fails between
+        # recording the attempt and handing the observation to the
+        # caller, the recorded live attempt must be cancelled — never
+        # orphaned until TTL.
+        settings = make_settings(
+            env, tmp_path, peak_bytes=1 * GiB, inode_estimate=1000,
+            heartbeat_seconds=300)  # force the heartbeat-thread start path
+        sa._settings = lambda: settings
+
+        real_thread = threading.Thread
+
+        class ExplodingThread(real_thread):
+            def __init__(self, *args, **kwargs):
+                raise RuntimeError("thread start unavailable")
+
+        monkeypatch = pytest.MonkeyPatch()
+        monkeypatch.setattr(sa.threading, "Thread", ExplodingThread)
+        try:
+            observation, relay = begin(env, tmp_path, settings)
+        finally:
+            monkeypatch.undo()
+        assert observation is None  # dispatch proceeds unaffected
+        snap = store_of().snapshot(now=time.time())
+        assert [a["dispatch_attempt_id"] for a in snap.live_attempts] == []
+
+    def test_heartbeat_thread_ticks_and_stops_on_settle(self, env, tmp_path):
+        # The integration's own heartbeat thread records live attempts
+        # while the dispatch runs and stops cleanly on settle.
+        settings = make_settings(
+            env, tmp_path, peak_bytes=1 * GiB, inode_estimate=1000,
+            heartbeat_seconds=1)
+        sa._settings = lambda: settings
+        observation, relay = begin(env, tmp_path, settings)
+        assert observation.status == "would-admit"
+        time.sleep(2.3)  # two tick windows of the 1 s heartbeat
+        rows = store_of().attempt_record(relay, now=time.time())
+        assert rows is not None
+        sa.settle_dispatch(observation, result={"final_response": "done"})
+        settled_at = time.time()
+        time.sleep(2.2)  # one more tick window: no post-settle heartbeats
+        assert store_of().snapshot(
+            now=settled_at).live_attempts == ()
+
     def test_would_admit_records_structured_estimate(self, env, tmp_path):
         settings = make_settings(
             env, tmp_path, peak_bytes=1 * GiB, inode_estimate=1000)
