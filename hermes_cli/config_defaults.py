@@ -1272,6 +1272,65 @@ DEFAULT_CONFIG: dict[str, Any] = {
         # openviking, holographic). Empty = built-in only.
         "provider": "",
     },
+    # Advisory storage-admission observation at the dispatch boundary
+    # (hermes-janitor #39/#49 launcher integration). OBSERVATION-ONLY and
+    # DISABLED BY DEFAULT: when `enabled` is false nothing is imported,
+    # written, or observed, and dispatch behavior is unchanged. When
+    # enabled, every dispatch attempt (agent turn, gateway turn, cron run,
+    # delegated subagent child) declares a structured storage estimate and
+    # is advisory-evaluated + accounted via hermes_janitor.launcher. A
+    # would-refuse or unavailable evaluation NEVER blocks, suspends, or
+    # cancels a dispatch, and no authoritative reservation is ever created
+    # here (mode is fixed to "advisory"; anything else fails closed to
+    # disabled).
+    "storage_admission": {
+        "enabled": False,
+        # Advisory only; any other value keeps the integration disabled.
+        "mode": "advisory",
+        # Directory containing the hermes_janitor package (the janitor
+        # install). Added to sys.path only while the integration is
+        # enabled; import failure = evaluation-unavailable, never a
+        # dispatch failure.
+        "library_path": "/usr/local/libexec/hermes-janitor",
+        # CommitmentStore path (live dispatch-attempt accounting). Empty =
+        # <hermes_home>/storage-admission/commitments.jsonl.
+        "state_path": "",
+        # Optional janitor reservation-ledger path enabling read-time
+        # reservation-backed coverage correlation (FIX4). Empty = no
+        # ledger consulted: Hermes dispatches are accounted as unreserved
+        # demand with explicit uncertainty about other launchers.
+        "ledger_path": "",
+        # Fresh per-domain observation source (janitor collector snapshot,
+        # [domain_observe] snapshot_path). Domains are classified with the
+        # janitor's own configuration (mountpoints, thresholds, floors,
+        # identity expectations). Missing snapshot evidence fails closed
+        # inside the advisory record; it never blocks a dispatch. Empty
+        # string = explicitly unconfigured (evaluation-unavailable).
+        "observation_snapshot_path": "/var/lib/hermes-janitor/domains-observation.json",
+        # Janitor configuration providing the [[domain]] sections used to
+        # classify observations. Empty = the janitor's default config path.
+        "janitor_config_path": "",
+        # One bounded advisory deadline (seconds) covering the whole
+        # evaluation+begin; worst-case added dispatch latency.
+        "timeout_seconds": 10.0,
+        # Attempt heartbeat interval (seconds; 0 disables). Keeps live
+        # attempts from lazily expiring during long dispatches.
+        "heartbeat_seconds": 300,
+        # Attempt TTL seconds (null = janitor default, 6 h).
+        "ttl_seconds": None,
+        # Storage budget classes (janitor classes; empty string = undeclared).
+        "class_agent": "routine-implementation",
+        "class_subagent": "routine-implementation",
+        # Domain legs declared per attempt (undeclared estimates resolve
+        # the class defaults inside shadow evaluation).
+        "domains": ["root", "workspace"],
+        # Optional explicit estimate overrides applied to every leg
+        # (null = undeclared: class defaults; cache_miss_bytes must be an
+        # explicit non-negative integer, 0 default).
+        "peak_bytes": None,
+        "inode_estimate": None,
+        "cache_miss_bytes": 0,
+    },
     # Subagent delegation: `backend` = task-routing strategy ("default": keys below), `backends.<name>` = its settings.
     "delegation": {
         "backend": "default",
