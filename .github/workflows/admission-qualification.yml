@@ -1,0 +1,28 @@
+# Hosted CI lane for the storage-admission dispatch integration (#39/#49
+# janitor side): calls the repository's canonical Tests workflow at this
+# exact head. The repository's main `ci.yaml` is disabled in this fork;
+# this caller keeps the full Python suite running for PRs that touch the
+# integration, without re-enabling anything.
+name: Admission qualification (039)
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "agent/storage_admission.py"
+      - "agent/turn_facade.py"
+      - "hermes_cli/config_defaults.py"
+      - "tests/agent/test_storage_admission.py"
+      - ".github/workflows/admission-qualification.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  tests:
+    name: Python tests (Tests workflow at this head)
+    uses: ./.github/workflows/tests.yml
+    with:
+      commit: ${{ github.event.pull_request.head.sha || github.sha }}
+      e2e: false
+      e2e_upgrade: false
